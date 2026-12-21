@@ -1,0 +1,477 @@
+"""
+ComfyUI-SysMon 指标采集核心
+
+设计要点：
+- 后台守护线程定时采样，数据缓存于内存，HTTP 接口只读缓存，不阻塞请求。
+- CPU 使用率通过两次 cpu_percent(None) 之间的差值获得（非阻塞）。
+- CPU 实时频率：Windows 下 psutil.cpu_freq().current 返回恒定基频，
+  改用 PDH 计数器 \\Processor Information(_Total)\\% Processor Performance × 基频
+  得到真实实时频率（win32pdh 常驻查询，避免反复启动 PowerShell）。
+- 磁盘 IO 速度通过两次 disk_io_counters 的字节差 / 时间差得到。
+- 磁盘盘符映射：初始化时通过 WMI 关联查一次，物理磁盘 → 盘符列表（静态缓存）。
+- 显卡数据来自 pynvml，自动过滤虚拟显卡（只保留带 NVML 句柄的实体卡）。
+- 内存频率走 WMI（Win32_PhysicalMemory），仅启动/低频刷新一次。
+- 任何依赖缺失或采集失败，对应字段降级为 None（前端显示 N/A），绝不抛异常中断。
+"""
+
+from __future__ import annotations
+
+import platform
+import re
+import subprocess
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+# ---------- 可选依赖降级 ----------
+try:
+    import psutil
+except ImportError:  # pragma: no cover
+    psutil = None  # type: ignore
+
+try:
+    import pynvml
+except ImportError:  # pragma: no cover
+    try:
+        import nvidia_ml_py3 as pynvml  # 某些发行版用这个名字
+    except ImportError:
+        pynvml = None  # type: ignore
+
+try:
+    import win32pdh
+except ImportError:  # pragma: no cover
+    win32pdh = None  # type: ignore
+
+IS_WINDOWS = platform.system() == "Windows"
+
+# ---------- 常量 ----------
+_SAMPLE_INTERVAL = 0.5  # 采样周期（秒）
+_GB = 1024 ** 3
+_MB = 1024 ** 2
+
+# 告警阈值（与 Q15 共识一致）
+THRESHOLD_TEMP_C = 80.0
+THRESHOLD_USAGE_PCT = 90.0
+
+
+def _safe_num(value: Any, digits: int = 1) -> Optional[float]:
+    """把数值规整为保留 n 位小数的 float；None/异常返回 None。"""
+    if value is None:
+        return None
+    try:
+        return round(float(value), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+class SysMonSampler:
+    """系统指标采样器：后台线程采集 + 缓存快照。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._nvml_ready = False
+        self._gpu_names: List[str] = []
+
+        # PDH 实时 CPU 频率相关
+        self._pdh_query = None
+        self._pdh_counter = None
+        self._cpu_base_mhz: Optional[float] = None
+        self._pdh_warm = False
+
+        # 缓存快照，初始全 None
+        self._cache: Dict[str, Any] = {
+            "cpu": {"usage": None, "freq_ghz": None, "cores": None},
+            "memory": {"used_gb": None, "total_gb": None, "percent": None, "freq_mhz": None},
+            "gpu": {"available": False, "devices": []},
+            "disk": {"mounts": [], "io": [], "available": False},
+            "meta": {"ts": None, "interval": _SAMPLE_INTERVAL},
+        }
+
+        # 差分采样所需的上一帧状态
+        self._prev_cpu_percent: Optional[List[float]] = None
+        self._prev_disk_io: Optional[Dict[str, Any]] = None
+        self._prev_tick: Optional[float] = None
+
+        self._mem_freq_mhz: Optional[int] = self._probe_memory_freq() if IS_WINDOWS else None
+        # 物理磁盘 → 盘符列表，静态映射（初始化时查一次）
+        self._disk_letters: Dict[str, List[str]] = self._probe_disk_letters() if IS_WINDOWS else {}
+
+    # ---------- 生命周期 ----------
+    def start(self) -> None:
+        if self._running:
+            return
+        self._init_nvml()
+        self._init_pdh()
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="SysMonSampler", daemon=True)
+        self._thread.start()
+        # 立即采一帧，避免前端首次轮询拿到空数据
+        self._sample_once()
+
+    def stop(self) -> None:
+        self._running = False
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        if self._nvml_ready and pynvml is not None:
+            try:
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+        if self._pdh_query is not None and win32pdh is not None:
+            try:
+                win32pdh.CloseQuery(self._pdh_query)
+            except Exception:
+                pass
+        self._nvml_ready = False
+        self._pdh_query = None
+
+    # ---------- 初始化辅助 ----------
+    def _init_nvml(self) -> None:
+        if pynvml is None:
+            return
+        try:
+            pynvml.nvmlInit()
+            count = pynvml.nvmlDeviceGetCount()
+            names = []
+            for i in range(count):
+                handle = pynvml.nvmlDeviceGetHandleByIndex(i)
+                name = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(name, bytes):
+                    name = name.decode("utf-8", "replace")
+                low = name.lower()
+                if "virtual" in low or "remote display" in low:
+                    continue
+                names.append(name)
+            self._gpu_names = names
+            self._nvml_ready = True
+        except Exception:
+            self._nvml_ready = False
+            self._gpu_names = []
+
+    def _init_pdh(self) -> None:
+        """初始化 PDH 实时频率查询，并确定基频。"""
+        if not IS_WINDOWS or win32pdh is None or psutil is None:
+            return
+        try:
+            freq = psutil.cpu_freq(percpu=False)
+            # max 是基频（如 3696MHz），current 在部分平台恒等于基频不可靠
+            base = freq.max if freq and freq.max and freq.max > 0 else (freq.current if freq else None)
+            self._cpu_base_mhz = base
+        except Exception:
+            self._cpu_base_mhz = None
+
+        if self._cpu_base_mhz is None:
+            return
+        try:
+            path = r"\Processor Information(_Total)\% Processor Performance"
+            query = win32pdh.OpenQuery()
+            counter = win32pdh.AddCounter(query, path)
+            win32pdh.CollectQueryData(query)  # 第一次采集返回 0，需预热
+            self._pdh_query = query
+            self._pdh_counter = counter
+            self._pdh_warm = False
+        except Exception:
+            self._pdh_query = None
+            self._pdh_counter = None
+
+    def _probe_memory_freq(self) -> Optional[int]:
+        """通过 PowerShell 的 WMI 读取物理内存条标称频率（MHz），取最大值。"""
+        try:
+            ps = (
+                "Get-CimInstance Win32_PhysicalMemory | "
+                "ForEach-Object { $_.ConfiguredClockSpeed; $_.Speed } | "
+                "Where-Object { $_ -gt 0 } | Sort-Object -Descending | Select-Object -First 1"
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                return int(float(out.stdout.strip().splitlines()[0]))
+        except Exception:
+            pass
+        return None
+
+    def _probe_disk_letters(self) -> Dict[str, List[str]]:
+        """通过 WMI 关联查询物理磁盘 → 盘符列表，例如 PhysicalDrive0 → [E:, F:]。"""
+        result: Dict[str, List[str]] = {}
+        try:
+            ps = (
+                "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
+                "$disk = $_; "
+                "$parts = Get-CimInstance -ClassName Win32_DiskDriveToDiskPartition | "
+                "Where-Object { $_.Antecedent.DeviceID -eq $disk.DeviceID }; "
+                "foreach ($p in $parts) { "
+                "$logical = Get-CimInstance -ClassName Win32_LogicalDiskToPartition | "
+                "Where-Object { $_.Antecedent.DeviceID -eq $p.Dependent.DeviceID }; "
+                "foreach ($l in $logical) { "
+                "Write-Output ($disk.DeviceID + '|' + $l.Dependent.DeviceID) "
+                "} } }"
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            if out.returncode == 0:
+                for line in out.stdout.strip().splitlines():
+                    if "|" not in line:
+                        continue
+                    dev, letter = line.split("|", 1)
+                    # 归一化 \\.\PHYSICALDRIVE0 → PhysicalDrive0
+                    m = re.search(r"PHYSICALDRIVE(\d+)", dev, re.IGNORECASE)
+                    if not m:
+                        continue
+                    key = f"PhysicalDrive{m.group(1)}"
+                    letter = letter.strip().rstrip("\\")
+                    result.setdefault(key, [])
+                    if letter and letter not in result[key]:
+                        result[key].append(letter)
+        except Exception:
+            pass
+        return result
+
+    # ---------- 采样循环 ----------
+    def _loop(self) -> None:
+        while self._running:
+            self._sample_once()
+            time.sleep(_SAMPLE_INTERVAL)
+
+    def _sample_once(self) -> None:
+        tick = time.monotonic()
+        dt = tick - self._prev_tick if self._prev_tick is not None else None
+
+        cpu = self._collect_cpu()
+        memory = self._collect_memory()
+        gpu = self._collect_gpu()
+        disk, self._prev_disk_io = self._collect_disk(dt)
+
+        snapshot = {
+            "cpu": cpu,
+            "memory": memory,
+            "gpu": gpu,
+            "disk": disk,
+            "meta": {"ts": round(time.time(), 1), "interval": _SAMPLE_INTERVAL},
+        }
+        with self._lock:
+            self._cache = snapshot
+        self._prev_tick = tick
+
+    # ---------- 各类采集 ----------
+    def _collect_cpu(self) -> Dict[str, Any]:
+        if psutil is None:
+            return {"usage": None, "freq_ghz": None, "cores": None}
+        try:
+            per_core = psutil.cpu_percent(interval=None, percpu=True)
+            usage = round(sum(per_core) / len(per_core), 1) if per_core else None
+            self._prev_cpu_percent = per_core
+        except Exception:
+            usage = None
+
+        freq_ghz = None
+        # 优先用 PDH 实时频率
+        if self._pdh_query is not None and win32pdh is not None and self._cpu_base_mhz:
+            try:
+                win32pdh.CollectQueryData(self._pdh_query)
+                if not self._pdh_warm:
+                    self._pdh_warm = True  # 首次值为 0，跳过这一帧
+                else:
+                    ok, perf = win32pdh.GetFormattedCounterValue(self._pdh_counter, win32pdh.PDH_FMT_DOUBLE)
+                    if ok and perf is not None and perf > 0:
+                        freq_ghz = _safe_num(self._cpu_base_mhz * perf / 100.0 / 1000.0, 2)
+            except Exception:
+                freq_ghz = None
+        # PDH 不可用时降级到 psutil.current
+        if freq_ghz is None:
+            try:
+                freq = psutil.cpu_freq(percpu=False)
+                freq_ghz = _safe_num(freq.current / 1000.0, 2) if freq and freq.current else None
+            except Exception:
+                freq_ghz = None
+
+        try:
+            cores = psutil.cpu_count(logical=True)
+        except Exception:
+            cores = None
+        return {"usage": usage, "freq_ghz": freq_ghz, "cores": cores}
+
+    def _collect_memory(self) -> Dict[str, Any]:
+        if psutil is None:
+            return {"used_gb": None, "total_gb": None, "percent": None, "freq_mhz": self._mem_freq_mhz}
+        try:
+            vm = psutil.virtual_memory()
+            return {
+                "used_gb": _safe_num(vm.used / _GB, 1),
+                "total_gb": _safe_num(vm.total / _GB, 1),
+                "percent": _safe_num(vm.percent, 1),
+                "freq_mhz": self._mem_freq_mhz,
+            }
+        except Exception:
+            return {"used_gb": None, "total_gb": None, "percent": None, "freq_mhz": self._mem_freq_mhz}
+
+    def _collect_gpu(self) -> Dict[str, Any]:
+        if not self._nvml_ready or pynvml is None:
+            return {"available": False, "devices": []}
+        devices: List[Dict[str, Any]] = []
+        index = 0
+        while index < len(self._gpu_names) or index < 8:
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            except Exception:
+                break
+            name = self._gpu_names[index] if index < len(self._gpu_names) else f"GPU {index}"
+            low = name.lower()
+            if "virtual" in low or "remote display" in low:
+                index += 1
+                continue
+            dev: Dict[str, Any] = {"index": index, "name": name}
+            try:
+                dev["utilization"] = _safe_num(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu, 0)
+            except Exception:
+                dev["utilization"] = None
+            try:
+                dev["clock_mhz"] = _safe_num(pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM), 0)
+            except Exception:
+                dev["clock_mhz"] = None
+            try:
+                dev["temp_c"] = _safe_num(pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU), 0)
+            except Exception:
+                dev["temp_c"] = None
+            try:
+                dev["power_w"] = _safe_num(pynvml.nvmlDeviceGetPowerUsage(handle) / 1000.0, 1)
+            except Exception:
+                dev["power_w"] = None
+            try:
+                mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                dev["vram_used_mb"] = _safe_num(mem.used / _MB, 0)
+                dev["vram_total_mb"] = _safe_num(mem.total / _MB, 0)
+                dev["vram_percent"] = _safe_num(mem.used / mem.total * 100.0, 1) if mem.total else None
+            except Exception:
+                dev["vram_used_mb"] = dev["vram_total_mb"] = dev["vram_percent"] = None
+            try:
+                # NVML PCIe 吞吐返回 KB/s，这里转成 MB/s
+                dev["pcie_tx_mbs"] = _safe_num(
+                    pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_TX_BYTES) / 1024.0, 1
+                )
+                dev["pcie_rx_mbs"] = _safe_num(
+                    pynvml.nvmlDeviceGetPcieThroughput(handle, pynvml.NVML_PCIE_UTIL_RX_BYTES) / 1024.0, 1
+                )
+            except Exception:
+                dev["pcie_tx_mbs"] = dev["pcie_rx_mbs"] = None
+            try:
+                dev["pcie_gen"] = pynvml.nvmlDeviceGetCurrPcieLinkGeneration(handle)
+                dev["pcie_width"] = pynvml.nvmlDeviceGetCurrPcieLinkWidth(handle)
+            except Exception:
+                dev["pcie_gen"] = dev["pcie_width"] = None
+            devices.append(dev)
+            index += 1
+        return {"available": bool(devices), "devices": devices}
+
+    def _collect_disk(self, dt: Optional[float]) -> tuple:
+        mounts: List[Dict[str, Any]] = []
+        io: List[Dict[str, Any]] = []
+        if psutil is None:
+            return {"mounts": mounts, "io": io, "available": False}, None
+
+        try:
+            parts = psutil.disk_partitions(all=False)
+            seen = set()
+            for p in parts:
+                mp = p.mountpoint
+                if mp in seen:
+                    continue
+                seen.add(mp)
+                try:
+                    usage = psutil.disk_usage(mp)
+                    mounts.append({
+                        "mount": mp,
+                        "used_gb": _safe_num(usage.used / _GB, 1),
+                        "total_gb": _safe_num(usage.total / _GB, 1),
+                        "percent": _safe_num(usage.percent, 1),
+                    })
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        try:
+            counters = psutil.disk_io_counters(perdisk=True) or {}
+            current = {
+                name: {"read": c.read_bytes, "write": c.write_bytes}
+                for name, c in counters.items()
+            }
+            if self._prev_disk_io is not None and dt and dt > 0:
+                for name, cur in current.items():
+                    prev = self._prev_disk_io.get(name)
+                    if prev is None:
+                        continue
+                    read_mbs = max(0.0, (cur["read"] - prev["read"]) / dt / _MB)
+                    write_mbs = max(0.0, (cur["write"] - prev["write"]) / dt / _MB)
+                    io.append({
+                        "name": name,
+                        "letters": self._disk_letters.get(name, []),
+                        "read_mbs": _safe_num(read_mbs, 2),
+                        "write_mbs": _safe_num(write_mbs, 2),
+                    })
+            io.sort(key=lambda x: x["name"])
+        except Exception:
+            current = None
+
+        return {
+            "mounts": mounts,
+            "io": io,
+            "available": bool(mounts),
+        }, current
+
+    # ---------- 对外只读接口 ----------
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            data = self._cache
+        return dict(data)
+
+    def device_options(self) -> List[str]:
+        """供 GPU 节点下拉框使用，形如 ['0 · RTX 3070', ...]。"""
+        if not self._nvml_ready:
+            return []
+        return [f"{i} · {name}" for i, name in enumerate(self._gpu_names)]
+
+    def disk_name_options(self) -> List[str]:
+        """供硬盘节点 I/O 下拉框使用，带盘符标注，形如 ['PhysicalDrive0 (E:, F:)', ...]。
+
+        优先用初始化时探测的静态盘符映射生成，不依赖 IO 采样时序，
+        避免节点注册早于第二帧采样时下拉为空。
+        """
+        names = set(self._disk_letters.keys())
+        with self._lock:
+            io = self._cache.get("disk", {}).get("io", []) or []
+        names.update(item["name"] for item in io)
+
+        options = []
+        for name in sorted(names, key=lambda s: int(re.search(r"\d+", s).group()) if re.search(r"\d+", s) else 0):
+            letters = self._disk_letters.get(name, [])
+            label = f"{name} ({', '.join(letters)})" if letters else name
+            options.append(label)
+        return options or ["(无)"]
+
+    def mount_options(self) -> List[str]:
+        """保留兼容；前端已不再使用挂载点下拉。"""
+        with self._lock:
+            mounts = self._cache.get("disk", {}).get("mounts", []) or []
+        return [item["mount"] for item in mounts] or ["(无)"]
+
+
+# 全局单例
+sampler = SysMonSampler()
+
+
+def start_sampler() -> None:
+    sampler.start()
+
+
+def stop_sampler() -> None:
+    sampler.stop()

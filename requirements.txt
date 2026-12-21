@@ -1,0 +1,9 @@
+# ComfyUI-SysMon 依赖
+# ComfyUI 便携版通常自带 psutil，但显式声明以确保各环境一致。
+psutil>=5.9.0
+# NVIDIA 显卡指标（占用率/频率/温度/功耗/显存/PCIe 吞吐）。
+# 缺此依赖或不在 NVIDIA 环境时，显卡节点自动降级显示 N/A，不影响其他节点。
+nvidia-ml-py>=12.535.0
+# Windows 实时 CPU 频率（PDH 性能计数器）。ComfyUI 便携版通常自带；
+# 缺失时 CPU 频率降级为标称基频，不影响其他指标。
+pywin32>=305; platform_system == "Windows"
