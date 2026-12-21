@@ -210,7 +210,10 @@ function renderDisk(data, diskWidget) {
   const label = letters.length ? `${io.name} (${letters.join(", ")})` : io.name;
   let h = section(`物理磁盘 · ${label}`);
 
-  // 该物理磁盘对应分区的容量/占用率（只显示与盘符匹配的挂载点）
+  // 容量来源优先级：
+  // 1) 盘符匹配成功 → 显示各分区的已用/总量/占用率（信息最丰富）
+  // 2) 盘符映射失败但后端给出了物理盘容量 → 直接显示物理盘总量 + 型号
+  // 3) 都没有 → N/A
   // 注意挂载点是 "D:\"，盘符是 "D:"，比较前统一去掉反斜杠
   const norm = (s) => String(s).replace(/\\/g, "").toUpperCase();
   const matched = mounts.filter((m) => letters.some((l) => norm(m.mount) === norm(l)));
@@ -225,6 +228,13 @@ function renderDisk(data, diskWidget) {
         )} (${num(m.percent, "%", 1)})</span>`,
         m.percent
       );
+    }
+  } else if (io.size_gb) {
+    // 盘符映射在部分机器上会失败（如动态磁盘/未分配盘符），
+    // 此时用后端从 WMI 直接读到的物理盘容量兜底，避免显示 N/A
+    h += row("磁盘容量", `<span class="sysmon-val">${num(io.size_gb, " GB", 1)}</span>`, null);
+    if (io.model) {
+      h += row("型号", `<span class="sysmon-model">${io.model}</span>`, null);
     }
   } else {
     h += row("容量", `<span class="sysmon-val">N/A</span>`, null);
@@ -301,7 +311,8 @@ app.registerExtension({
           attach(node, (d) => renderGPU(d, gw), 250);
         } else if (nodeData.name === "SysMonDisk") {
           const dw = widgetsFind(node, "物理磁盘");
-          attach(node, (d) => renderDisk(d, dw), 160);
+          // 盘符映射失败的机器上会多显示一行"型号"，留足高度
+          attach(node, (d) => renderDisk(d, dw), 190);
         }
         if (node.onResize) node.onResize();
       }, 0);
@@ -348,6 +359,16 @@ style.textContent = `
 .sysmon-value { text-align: right; white-space: nowrap; }
 .sysmon-val { color: #e6eaf2; font-variant-numeric: tabular-nums; font-weight: 500; }
 .sysmon-val.hot { color: #ff5b5b; font-weight: 700; text-shadow: 0 0 6px rgba(255,91,91,.4); }
+.sysmon-model {
+  color: #9aa4b8;
+  font-size: 10px;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: bottom;
+}
 .sysmon-bar {
   height: 9px;
   margin-top: 3px;

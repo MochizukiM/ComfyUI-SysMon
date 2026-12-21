@@ -95,8 +95,12 @@ class SysMonSampler:
         self._prev_tick: Optional[float] = None
 
         self._mem_freq_mhz: Optional[int] = self._probe_memory_freq() if IS_WINDOWS else None
-        # 物理磁盘 → 盘符列表，静态映射（初始化时查一次）
-        self._disk_letters: Dict[str, List[str]] = self._probe_disk_letters() if IS_WINDOWS else {}
+        # 物理磁盘信息（容量/型号/盘符），静态映射（初始化时查一次）。
+        # 容量/型号来自 Win32_DiskDrive 基础查询（可靠），盘符来自关联查询（部分机器会失败）。
+        self._disk_info: Dict[str, Dict[str, Any]] = self._probe_disk_info() if IS_WINDOWS else {}
+        self._disk_letters: Dict[str, List[str]] = {
+            k: v.get("letters", []) for k, v in self._disk_info.items()
+        }
 
     # ---------- 生命周期 ----------
     def start(self) -> None:
@@ -196,9 +200,66 @@ class SysMonSampler:
             pass
         return None
 
-    def _probe_disk_letters(self) -> Dict[str, List[str]]:
-        """通过 WMI 关联查询物理磁盘 → 盘符列表，例如 PhysicalDrive0 → [E:, F:]。"""
-        result: Dict[str, List[str]] = {}
+    @staticmethod
+    def _norm_dev(dev: str) -> Optional[str]:
+        """归一化 \\\\.\\PHYSICALDRIVE0 → PhysicalDrive0。"""
+        try:
+            m = re.search(r"PHYSICALDRIVE(\d+)", dev, re.IGNORECASE)
+            return f"PhysicalDrive{m.group(1)}" if m else None
+        except Exception:
+            return None
+
+    def _probe_disk_info(self) -> Dict[str, Dict[str, Any]]:
+        """探测每块物理磁盘的容量、型号与盘符列表（静态缓存，初始化时查一次）。
+
+        分两条独立查询，互不影响：
+        - 查询 A（基础、可靠）：Win32_DiskDrive 的 Size / Model，直接给出物理盘容量与型号。
+          这是容量显示的主来源，不依赖任何盘符/分区映射。
+        - 查询 B（关联、部分机器会失败）：DiskDrive → Partition → LogicalDisk 三层关联，
+          得到盘符列表，仅用于把容量拆成 C:/D: 等分区明细及下拉标注。
+        查询 B 失败时，查询 A 的容量/型号仍然可用，前端据此显示物理盘总量而非 N/A。
+        """
+        result: Dict[str, Dict[str, Any]] = {}
+
+        def ensure(key: str) -> Dict[str, Any]:
+            return result.setdefault(key, {"size_gb": None, "model": "", "letters": []})
+
+        # ---- 查询 A：容量 + 型号（单类查询，跨机器最可靠）----
+        try:
+            ps = (
+                "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
+                "$size = if ($_.Size) { [math]::Round($_.Size/1GB,1) } else { 0 }; "
+                "$model = ($_.Model -replace '\\s+',' ').Trim(); "
+                "Write-Output ($_.DeviceID + '|' + $size + '|' + $model) "
+                "}"
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+            if out.returncode == 0:
+                for line in out.stdout.strip().splitlines():
+                    if "|" not in line:
+                        continue
+                    parts = line.split("|", 2)
+                    key = self._norm_dev(parts[0])
+                    if not key:
+                        continue
+                    entry = ensure(key)
+                    try:
+                        size = float(parts[1])
+                        if size > 0:
+                            entry["size_gb"] = _safe_num(size, 1)
+                    except (ValueError, IndexError):
+                        pass
+                    if len(parts) > 2 and parts[2].strip():
+                        entry["model"] = parts[2].strip()
+        except Exception:
+            pass
+
+        # ---- 查询 B：物理磁盘 → 盘符列表（关联查询，失败不影响容量）----
         try:
             ps = (
                 "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
@@ -216,24 +277,22 @@ class SysMonSampler:
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True,
                 text=True,
-                timeout=6,
+                timeout=8,
             )
             if out.returncode == 0:
                 for line in out.stdout.strip().splitlines():
                     if "|" not in line:
                         continue
                     dev, letter = line.split("|", 1)
-                    # 归一化 \\.\PHYSICALDRIVE0 → PhysicalDrive0
-                    m = re.search(r"PHYSICALDRIVE(\d+)", dev, re.IGNORECASE)
-                    if not m:
+                    key = self._norm_dev(dev)
+                    if not key:
                         continue
-                    key = f"PhysicalDrive{m.group(1)}"
                     letter = letter.strip().rstrip("\\")
-                    result.setdefault(key, [])
-                    if letter and letter not in result[key]:
-                        result[key].append(letter)
+                    if letter and letter not in ensure(key)["letters"]:
+                        ensure(key)["letters"].append(letter)
         except Exception:
             pass
+
         return result
 
     # ---------- 采样循环 ----------
@@ -412,9 +471,17 @@ class SysMonSampler:
                         continue
                     read_mbs = max(0.0, (cur["read"] - prev["read"]) / dt / _MB)
                     write_mbs = max(0.0, (cur["write"] - prev["write"]) / dt / _MB)
+                    # 归一化查找：psutil 的磁盘名在不同机器上可能是
+                    # PhysicalDrive2 / \\.\PhysicalDrive2 / 大小写不同，统一成 PhysicalDriveN 再查
+                    key = self._norm_dev(name) or name
+                    info = self._disk_info.get(key, {})
                     io.append({
-                        "name": name,
-                        "letters": self._disk_letters.get(name, []),
+                        # 统一用归一化名，保证前端 parseDiskName 一定能解析
+                        "name": key,
+                        "letters": self._disk_letters.get(key, []),
+                        # 容量/型号直接来自 WMI 物理盘查询，不依赖盘符映射链
+                        "size_gb": info.get("size_gb"),
+                        "model": info.get("model", ""),
                         "read_mbs": _safe_num(read_mbs, 2),
                         "write_mbs": _safe_num(write_mbs, 2),
                     })
@@ -446,15 +513,22 @@ class SysMonSampler:
         优先用初始化时探测的静态盘符映射生成，不依赖 IO 采样时序，
         避免节点注册早于第二帧采样时下拉为空。
         """
-        names = set(self._disk_letters.keys())
+        names = set(self._disk_info.keys())
         with self._lock:
             io = self._cache.get("disk", {}).get("io", []) or []
-        names.update(item["name"] for item in io)
+        names.update(self._norm_dev(item["name"]) or item["name"] for item in io)
 
         options = []
         for name in sorted(names, key=lambda s: int(re.search(r"\d+", s).group()) if re.search(r"\d+", s) else 0):
             letters = self._disk_letters.get(name, [])
-            label = f"{name} ({', '.join(letters)})" if letters else name
+            size = self._disk_info.get(name, {}).get("size_gb")
+            if letters:
+                label = f"{name} ({', '.join(letters)})"
+            elif size:
+                # 盘符映射失败时（如部分机器），用容量标注以区分各物理盘
+                label = f"{name} ({size:g}GB)"
+            else:
+                label = name
             options.append(label)
         return options or ["(无)"]
 
