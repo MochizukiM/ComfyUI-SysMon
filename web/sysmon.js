@@ -282,18 +282,60 @@ function attach(node, renderFn, initialHeight) {
   const TITLE_H = window.LiteGraph?.NODE_TITLE_HEIGHT ?? 30;
   const computeNodeHeight = () => TITLE_H + nativeCount * NATIVE_ROW_H + node._widgetHeight + 8;
 
-  // 测量真实内容高度并驱动节点高度自适应。
+  // 读取 ComfyUI 的网格吸附设置（同步）。
+  // - pysssss.SnapToGrid：全局"Always snap to grid"开关，默认 false
+  // - Comfy.SnapToGrid.GridSize：网格大小，默认取 litegraph 的 CANVAS_GRID_SIZE
+  const getSnapGrid = () => {
+    try {
+      const settings = app?.ui?.settings;
+      if (!settings || typeof settings.getSettingValue !== "function") return 0;
+      const on = settings.getSettingValue("pysssss.SnapToGrid");
+      if (!on) return 0;
+      let g = settings.getSettingValue("Comfy.SnapToGrid.GridSize");
+      g = Number(g);
+      if (!g || g < 1) {
+        g = window.LiteGraph?.CANVAS_GRID_SIZE || 20;
+      }
+      return g;
+    } catch (e) {
+      return 0;
+    }
+  };
+  const snap = (v, grid, mode = "round") =>
+    grid ? grid * Math[mode](v / grid) : v;
+
+  // 测量真实内容高度并驱动节点高度自适应；若全局网格吸附开启，宽高对齐到网格。
   // 仅当已经渲染过真实数据后才测量，避免首帧"加载中"占位把节点缩塌。
   let ready = false;
   const applyHeight = () => {
     if (!ready) return;
+    // 真实内容高度（DOM widget 部分）
     const measured = Math.ceil(inner.offsetHeight) + 4; // +4 = .sysmon-widget 上下 padding
     if (measured <= 0) return;
+
+    const grid = getSnapGrid();
     // minHeight 保证内容在容器里始终可见；节点框高度由 _widgetHeight 驱动
     el.style.minHeight = `${measured}px`;
-    if (measured !== node._widgetHeight) {
-      node._widgetHeight = measured;
-      node.setSize([node.size[0], computeNodeHeight()]);
+
+    let widgetH = measured;
+    let targetW = node.size[0];
+    let targetH = computeNodeHeight();
+
+    if (grid) {
+      // 高度用 ceil 吸附：宁可多留一点网格边距，也绝不裁切内容
+      targetH = snap(targetH, grid, "ceil");
+      // 反推出 DOM widget 高度，保证 computeLayoutSize 与节点总高一致
+      widgetH = targetH - (TITLE_H + nativeCount * NATIVE_ROW_H + 8);
+      // 宽度用 round 吸附，保证不小于最小宽度对应的网格
+      const minW = Math.max(targetW, 340);
+      targetW = Math.max(snap(minW, grid, "round"), snap(340, grid, "ceil"));
+    }
+
+    const changedW = targetW !== node.size[0];
+    const changedH = widgetH !== node._widgetHeight || targetH !== node.size[1];
+    if (changedW || changedH) {
+      node._widgetHeight = widgetH;
+      node.setSize([targetW, targetH]);
     }
     node.graph?.setDirtyCanvas(true, true);
   };
