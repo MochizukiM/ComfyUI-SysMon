@@ -246,39 +246,78 @@ function renderDisk(data, diskWidget) {
 }
 
 // ---------- 附加到节点 ----------
-function attach(node, renderFn, height) {
+// 高度自适应：DOM widget 的内容行数会变化（硬盘节点尤其明显——盘符数量、
+// 是否降级显示型号都改变行数）。固定高度会导致盘符少时下方留白、盘符多时裁切。
+// 这里借鉴 KJNodes 的成熟做法：用 node._widgetHeight 动态变量驱动
+// getMinHeight/getMaxHeight/getHeight，渲染后用 ResizeObserver 测量真实内容高度，
+// 再通过 setSize() 让节点精确贴合内容。
+function attach(node, renderFn, initialHeight) {
   const el = document.createElement("div");
   el.className = "sysmon-widget";
-  el.style.height = `${height}px`;
-  // 先放一个占位内容，确保即使首帧数据未到也不会是纯空白块
-  el.innerHTML = `<div class="sysmon-sec">SysMon 加载中…</div>`;
+  // 用内部 inner 承载内容：测量它的 offsetHeight 得到真实内容高度，
+  // 避免测量 el 自身时被 minHeight/容器高度撑大而导致自引用、测不准。
+  const inner = document.createElement("div");
+  el.appendChild(inner);
+  inner.innerHTML = `<div class="sysmon-sec">SysMon 加载中…</div>`;
 
-  // 关键防御：无输入的节点（CPU/内存）其 node.widgets 可能为 undefined，
-  // 直接 .filter 会抛异常导致整个 attach 中断 → 节点空白。
+  // 关键防御：无输入节点（CPU/内存）的 node.widgets 可能为 undefined
   const widgets = node.widgets || [];
-  const comboCount = widgets.filter((w) => w && w.type !== "sysmon").length;
-  const extra = 30 /* 标题栏 */ + comboCount * 30 + 12;
+  const nativeCount = widgets.filter((w) => w && w.type !== "sysmon" && !w.hidden).length;
 
-  // 先把 DOM widget 加上，确保节点一定有内容容器
-  // hideOnZoom 设为 false：缩放时不用占位背景覆盖 DOM，避免显示为纯空白块
+  node._widgetHeight = initialHeight;
+
+  // 三元组都读动态变量，让 litegraph 的 computeLayoutSize 用实时高度
   node.addDOMWidget("sysmon_display", "sysmon", el, {
     hideOnZoom: false,
     serialize: false,
-    getHeight: () => height,
+    margin: 0,
+    getMinHeight: () => node._widgetHeight,
+    getMaxHeight: () => node._widgetHeight,
+    getHeight: () => node._widgetHeight,
   });
-  node.size = [Math.max(node.size?.[0] || 320, 340), extra + height];
+  node.resizable = true;
+
+  // LiteGraph 的 computeSize 对 DOM widget 用固定值，需手动累加节点总高度
+  const NATIVE_ROW_H = (window.LiteGraph?.NODE_WIDGET_HEIGHT ?? 20) + 4;
+  const TITLE_H = window.LiteGraph?.NODE_TITLE_HEIGHT ?? 30;
+  const computeNodeHeight = () => TITLE_H + nativeCount * NATIVE_ROW_H + node._widgetHeight + 8;
+
+  // 测量真实内容高度并驱动节点高度自适应。
+  // 仅当已经渲染过真实数据后才测量，避免首帧"加载中"占位把节点缩塌。
+  let ready = false;
+  const applyHeight = () => {
+    if (!ready) return;
+    const measured = Math.ceil(inner.offsetHeight) + 4; // +4 = .sysmon-widget 上下 padding
+    if (measured <= 0) return;
+    // minHeight 保证内容在容器里始终可见；节点框高度由 _widgetHeight 驱动
+    el.style.minHeight = `${measured}px`;
+    if (measured !== node._widgetHeight) {
+      node._widgetHeight = measured;
+      node.setSize([node.size[0], computeNodeHeight()]);
+    }
+    node.graph?.setDirtyCanvas(true, true);
+  };
+
+  // 内容变化（盘符数量、型号、进度条增减）时自动重测
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => applyHeight()).observe(inner);
+  }
 
   const paint = () => {
     if (!cache) return;
     try {
-      el.innerHTML = renderFn(cache);
+      inner.innerHTML = renderFn(cache);
     } catch (e) {
-      el.innerHTML = `<div class="sysmon-na">渲染异常: ${String(e)}</div>`;
+      inner.innerHTML = `<div class="sysmon-na">渲染异常: ${String(e)}</div>`;
     }
+    ready = true;
+    applyHeight();
   };
 
+  // 初始尺寸
+  node.size = [Math.max(node.size?.[0] || 320, 340), computeNodeHeight()];
+
   // 用 setInterval 作为主渲染驱动（不依赖 rAF，避免某些节点状态下被暂停）
-  // 200ms 检查一次，按全局间隔节流实际重绘。
   let lastRender = 0;
   setInterval(() => {
     if (!cache) return;
