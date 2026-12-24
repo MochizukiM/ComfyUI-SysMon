@@ -237,83 +237,138 @@ class SysMonSampler:
         except Exception:
             return None
 
+    @staticmethod
+    def _probe_disk_ctypes() -> Dict[str, Dict[str, Any]]:
+        """纯 Win32 API（ctypes）+ psutil 探测物理盘盘符与容量，不依赖 PowerShell/WMI。
+
+        这是主探测路径：打开卷设备 "\\\\.\\X:" 并用 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+        拿到卷所在的 PhysicalDriveN；容量用 psutil.disk_usage 对该盘所有分区求和。
+        普通权限即可、毫秒级完成，避免了另一台机器上 PowerShell/WMI 查询失败导致
+        盘符与容量全丢的问题。任何异常都安全降级为空 dict。
+        """
+        result: Dict[str, Dict[str, Any]] = {}
+        if not IS_WINDOWS or psutil is None:
+            return result
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            share = 1 | 2  # FILE_SHARE_READ | FILE_SHARE_WRITE
+            open_existing = 3
+            invalid = ctypes.c_void_p(-1).value
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            k32.DeviceIoControl.restype = wintypes.BOOL
+            k32.DeviceIoControl.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+            ]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            class _Extent(ctypes.Structure):
+                _fields_ = [
+                    ("DiskNumber", wintypes.DWORD),
+                    ("StartingOffset", ctypes.c_longlong),
+                    ("ExtentLength", ctypes.c_longlong),
+                ]
+
+            class _Extents(ctypes.Structure):
+                _fields_ = [("NumberOfDiskExtents", wintypes.DWORD), ("Extents", _Extent * 16)]
+
+            ioctl = 0x00560000  # IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+
+            def letter_to_disk(letter: str) -> Optional[int]:
+                h = k32.CreateFileW("\\\\.\\" + letter, 0, share, None, open_existing, 0, None)
+                if h in (None, invalid):
+                    return None
+                try:
+                    buf = _Extents()
+                    ret = wintypes.DWORD()
+                    ok = k32.DeviceIoControl(
+                        h, ioctl, None, 0, ctypes.byref(buf), ctypes.sizeof(buf), ctypes.byref(ret), None
+                    )
+                    if ok and buf.NumberOfDiskExtents > 0:
+                        return int(buf.Extents[0].DiskNumber)
+                except Exception:
+                    return None
+                finally:
+                    k32.CloseHandle(h)
+                return None
+
+            for part in psutil.disk_partitions(all=False):
+                letter = part.mountpoint.rstrip("\\").upper()
+                if len(letter) != 2 or letter[1] != ":":
+                    continue
+                dn = letter_to_disk(letter)
+                if dn is None:
+                    continue
+                try:
+                    total_gb = psutil.disk_usage(part.mountpoint).total / _GB
+                except Exception:
+                    continue
+                entry = result.setdefault(f"PhysicalDrive{dn}", {"size_gb": 0.0, "model": "", "letters": []})
+                if letter not in entry["letters"]:
+                    entry["letters"].append(letter)
+                entry["size_gb"] = round(entry["size_gb"] + total_gb, 1)
+        except Exception:
+            return {}
+        return result
+
     def _probe_disk_info(self) -> Dict[str, Dict[str, Any]]:
         """探测每块物理磁盘的容量、型号与盘符列表（静态缓存）。
 
-        容量/型号（查询 A）与盘符映射（查询 B）**彻底拆成两次独立调用**，
-        任一条超时或失败都不影响另一条——避免过去「合并成一条命令后，B 段
-        关联查询超时把已输出的 A 段容量一起连坐丢弃」导致容量 N/A 的回归。
+        主路径是纯 Win32 API（ctypes）+ psutil，完全不依赖 PowerShell/WMI 子进程：
+        - 盘符映射：IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS（普通权限即可，毫秒级）
+        - 容量：psutil.disk_usage 对该物理盘所有分区求和
+        这保证了在另一台机器（PowerShell 缺失/受限/执行策略/WMI 异常）上也能稳定
+        显示盘符与容量，不再出现 N/A。
 
-        - 查询 A：Get-CimInstance Win32_DiskDrive（单类查询，最可靠）→ 容量 + 型号
-        - 查询 B：Get-Partition（存储模块，快且稳）→ DiskNumber → 盘符
-          DiskNumber 与 PhysicalDriveN 的 N 一一对应，替代脆弱的三层 WMI 关联。
+        PowerShell 查询仅作可选增强，用于补型号和「整盘精确容量」（分区求和会略小
+        于整盘，因为含未分配空间）；其失败不影响主路径结果。
         """
-        result: Dict[str, Dict[str, Any]] = {}
+        result: Dict[str, Dict[str, Any]] = self._probe_disk_ctypes()
 
         def ensure(key: str) -> Dict[str, Any]:
             return result.setdefault(key, {"size_gb": None, "model": "", "letters": []})
 
-        def run_ps(script: str, timeout: int) -> Optional[str]:
-            try:
-                out = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
-                return out.stdout if out.returncode == 0 else None
-            except Exception:
-                return None
-
-        # ---- 查询 A：容量 + 型号（单类查询，与主显示直接相关，优先保证）----
-        ps_a = (
-            "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
-            "$size = if ($_.Size) { [math]::Round($_.Size/1GB,1) } else { 0 }; "
-            "$model = ($_.Model -replace '\\s+',' ').Trim(); "
-            "Write-Output ($_.DeviceID + '|' + $size + '|' + $model) "
-            "}"
-        )
-        stdout_a = run_ps(ps_a, 8)
-        if stdout_a:
-            for line in stdout_a.strip().splitlines():
-                if "|" not in line:
-                    continue
-                parts = line.split("|", 2)
-                key = self._norm_dev(parts[0])
-                if not key:
-                    continue
-                entry = ensure(key)
-                try:
-                    size = float(parts[1])
-                    if size > 0:
-                        entry["size_gb"] = _safe_num(size, 1)
-                except (ValueError, IndexError):
-                    pass
-                if len(parts) > 2 and parts[2].strip():
-                    entry["model"] = parts[2].strip()
-
-        # ---- 查询 B：物理磁盘编号 → 盘符列表（存储模块，快且稳）----
-        # Get-Partition 的 DiskNumber 与 PhysicalDriveN 的 N 对应
-        ps_b = (
-            "Get-Partition | Where-Object { $_.DriveLetter } | "
-            "ForEach-Object { Write-Output ($_.DiskNumber.ToString() + '|' + $_.DriveLetter) }"
-        )
-        stdout_b = run_ps(ps_b, 8)
-        if stdout_b:
-            for line in stdout_b.strip().splitlines():
-                if "|" not in line:
-                    continue
-                idx, letter = line.split("|", 1)
-                idx = idx.strip()
-                letter = letter.strip().rstrip("\\:")
-                if not idx.isdigit() or not letter:
-                    continue
-                key = f"PhysicalDrive{idx}"
-                letters = ensure(key)["letters"]
-                # 统一成 "D:" 格式，与前端分区匹配及旧版下拉标注保持一致
-                letter = f"{letter}:"
-                if letter not in letters:
-                    letters.append(letter)
+        # ---- 可选增强：PowerShell 补型号 + 精确整盘容量（失败静默忽略）----
+        try:
+            ps = (
+                "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
+                "$size = if ($_.Size) { [math]::Round($_.Size/1GB,1) } else { 0 }; "
+                "$model = ($_.Model -replace '\\s+',' ').Trim(); "
+                "Write-Output ($_.DeviceID + '|' + $size + '|' + $model) "
+                "}"
+            )
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if out.returncode == 0:
+                for line in out.stdout.strip().splitlines():
+                    if "|" not in line:
+                        continue
+                    parts = line.split("|", 2)
+                    key = self._norm_dev(parts[0])
+                    if not key:
+                        continue
+                    entry = ensure(key)
+                    try:
+                        size = float(parts[1])
+                        if size > 0:
+                            entry["size_gb"] = _safe_num(size, 1)  # 精确整盘容量优先
+                    except (ValueError, IndexError):
+                        pass
+                    if len(parts) > 2 and parts[2].strip():
+                        entry["model"] = parts[2].strip()
+        except Exception:
+            pass
 
         return result
 
@@ -515,6 +570,12 @@ class SysMonSampler:
             "mounts": mounts,
             "io": io,
             "available": bool(mounts),
+            # 诊断信息：ctypes 主路径是否拿到盘符/容量，便于远程定位
+            "probe": {
+                "disks": len(self._disk_info),
+                "with_letters": sum(1 for v in self._disk_info.values() if v.get("letters")),
+                "with_size": sum(1 for v in self._disk_info.values() if v.get("size_gb")),
+            },
         }, current
 
     # ---------- 对外只读接口 ----------
