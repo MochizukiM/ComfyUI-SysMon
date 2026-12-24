@@ -113,6 +113,27 @@ class SysMonSampler:
         self._thread.start()
         # 立即采一帧，避免前端首次轮询拿到空数据
         self._sample_once()
+        # 启动高峰期 WMI 可能尚未就绪，延迟补探盘符/容量标注（不阻塞采样）
+        if IS_WINDOWS:
+            threading.Thread(target=self._delayed_disk_reprobe, name="SysMonDiskReprobe", daemon=True).start()
+
+    def _delayed_disk_reprobe(self) -> None:
+        """启动后数次补探磁盘标注，若首次查询因 WMI 未就绪而退化则自动补全。"""
+        for wait in (5, 10, 20):
+            time.sleep(wait)
+            if not self._running:
+                return
+            with self._lock:
+                has_letters = any(v.get("letters") for v in self._disk_info.values())
+                has_size = any(v.get("size_gb") for v in self._disk_info.values())
+            if has_letters and has_size:
+                return  # 标注已完整，无需继续补探
+            info = self._probe_disk_info()
+            new_letters = {k: v.get("letters", []) for k, v in info.items()}
+            with self._lock:
+                if info:
+                    self._disk_info = info
+                    self._disk_letters = new_letters
 
     def stop(self) -> None:
         self._running = False
@@ -210,86 +231,64 @@ class SysMonSampler:
             return None
 
     def _probe_disk_info(self) -> Dict[str, Dict[str, Any]]:
-        """探测每块物理磁盘的容量、型号与盘符列表（静态缓存，初始化时查一次）。
+        """探测每块物理磁盘的容量、型号与盘符列表（静态缓存）。
 
-        分两条独立查询，互不影响：
-        - 查询 A（基础、可靠）：Win32_DiskDrive 的 Size / Model，直接给出物理盘容量与型号。
-          这是容量显示的主来源，不依赖任何盘符/分区映射。
-        - 查询 B（关联、部分机器会失败）：DiskDrive → Partition → LogicalDisk 三层关联，
-          得到盘符列表，仅用于把容量拆成 C:/D: 等分区明细及下拉标注。
-        查询 B 失败时，查询 A 的容量/型号仍然可用，前端据此显示物理盘总量而非 N/A。
+        旧实现在「每块盘」的循环里反复全表查询 WMI 关联类，6 块盘要起 13 次
+        CIM 查询，ComfyUI 启动高峰期极易超时，导致盘符/容量标注整个丢失。
+        现在合并为**单次 PowerShell 调用**：三个 CIM 类各枚举一次到内存，
+        再在内存中关联，输出行以 'A|'（容量/型号）和 'B|'（盘符）区分。
+        A、B 两段互相独立，B 段失败仍保留 A 段的容量与型号。
         """
         result: Dict[str, Dict[str, Any]] = {}
 
         def ensure(key: str) -> Dict[str, Any]:
             return result.setdefault(key, {"size_gb": None, "model": "", "letters": []})
 
-        # ---- 查询 A：容量 + 型号（单类查询，跨机器最可靠）----
         try:
             ps = (
-                "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
-                "$size = if ($_.Size) { [math]::Round($_.Size/1GB,1) } else { 0 }; "
-                "$model = ($_.Model -replace '\\s+',' ').Trim(); "
-                "Write-Output ($_.DeviceID + '|' + $size + '|' + $model) "
+                "$dd = @(Get-CimInstance Win32_DiskDrive); "
+                "$d2p = @(Get-CimInstance Win32_DiskDriveToDiskPartition); "
+                "$l2p = @(Get-CimInstance Win32_LogicalDiskToPartition); "
+                "foreach ($disk in $dd) { "
+                "  $size = if ($disk.Size) { [math]::Round($disk.Size/1GB,1) } else { 0 }; "
+                "  $model = ($disk.Model -replace '\\s+',' ').Trim(); "
+                "  Write-Output ('A|' + $disk.DeviceID + '|' + $size + '|' + $model); "
+                "  foreach ($p in ($d2p | Where-Object { $_.Antecedent.DeviceID -eq $disk.DeviceID })) { "
+                "    foreach ($l in ($l2p | Where-Object { $_.Antecedent.DeviceID -eq $p.Dependent.DeviceID })) { "
+                "      Write-Output ('B|' + $disk.DeviceID + '|' + $l.Dependent.DeviceID); "
+                "    } "
+                "  } "
                 "}"
             )
             out = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                 capture_output=True,
                 text=True,
-                timeout=6,
+                timeout=15,
             )
             if out.returncode == 0:
                 for line in out.stdout.strip().splitlines():
-                    if "|" not in line:
+                    tag, sep, payload = line.partition("|")
+                    if not sep or tag not in ("A", "B"):
                         continue
-                    parts = line.split("|", 2)
-                    key = self._norm_dev(parts[0])
+                    parts = payload.split("|", 2)
+                    key = self._norm_dev(parts[0]) if parts else None
                     if not key:
                         continue
-                    entry = ensure(key)
-                    try:
-                        size = float(parts[1])
-                        if size > 0:
-                            entry["size_gb"] = _safe_num(size, 1)
-                    except (ValueError, IndexError):
-                        pass
-                    if len(parts) > 2 and parts[2].strip():
-                        entry["model"] = parts[2].strip()
-        except Exception:
-            pass
-
-        # ---- 查询 B：物理磁盘 → 盘符列表（关联查询，失败不影响容量）----
-        try:
-            ps = (
-                "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
-                "$disk = $_; "
-                "$parts = Get-CimInstance -ClassName Win32_DiskDriveToDiskPartition | "
-                "Where-Object { $_.Antecedent.DeviceID -eq $disk.DeviceID }; "
-                "foreach ($p in $parts) { "
-                "$logical = Get-CimInstance -ClassName Win32_LogicalDiskToPartition | "
-                "Where-Object { $_.Antecedent.DeviceID -eq $p.Dependent.DeviceID }; "
-                "foreach ($l in $logical) { "
-                "Write-Output ($disk.DeviceID + '|' + $l.Dependent.DeviceID) "
-                "} } }"
-            )
-            out = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            if out.returncode == 0:
-                for line in out.stdout.strip().splitlines():
-                    if "|" not in line:
-                        continue
-                    dev, letter = line.split("|", 1)
-                    key = self._norm_dev(dev)
-                    if not key:
-                        continue
-                    letter = letter.strip().rstrip("\\")
-                    if letter and letter not in ensure(key)["letters"]:
-                        ensure(key)["letters"].append(letter)
+                    if tag == "A":
+                        entry = ensure(key)
+                        try:
+                            size = float(parts[1])
+                            if size > 0:
+                                entry["size_gb"] = _safe_num(size, 1)
+                        except (ValueError, IndexError):
+                            pass
+                        if len(parts) > 2 and parts[2].strip():
+                            entry["model"] = parts[2].strip()
+                    else:
+                        letter = parts[1].strip().rstrip("\\") if len(parts) > 1 else ""
+                        if letter and letter not in ensure(key)["letters"]:
+                            ensure(key)["letters"].append(letter)
         except Exception:
             pass
 

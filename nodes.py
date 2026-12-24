@@ -10,9 +10,31 @@ ComfyUI-SysMon 节点定义
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Tuple
 
 from .metrics import sampler
+
+
+class _DiskOptionList(list):
+    """硬盘下拉选项列表：让 ComfyUI 的 combo 校验容忍标注波动。
+
+    ComfyUI 后端 execution.py 用 `val not in combo_options` 严格比对字符串。
+    而硬盘下拉的标注（盘符/容量）来自 WMI 查询，在启动高峰期偶发超时会退化成
+    纯设备名，或跨机器盘符/容量不同，导致已保存工作流里的 'PhysicalDrive4 (D:)'
+    某次启动时不在当前选项列表里 → 报 "Value not in list"、输出节点被忽略。
+
+    这里重写 __contains__：只要值指向一个合法的 PhysicalDriveN（无论标注是
+    盘符、容量还是无标注），就视为合法值放行；具体盘符标注的呈现交给前端。
+    /object_info 序列化时该子类仍是普通字符串数组，下拉显示不受影响。
+    """
+
+    _VALID = re.compile(r"^\s*PhysicalDrive\d+\s*(?:\([^)]*\))?\s*$", re.IGNORECASE)
+
+    def __contains__(self, item: object) -> bool:
+        if super().__contains__(item):
+            return True
+        return isinstance(item, str) and self._VALID.match(item) is not None
 
 
 class _SysMonBase:
@@ -69,7 +91,7 @@ class SysMonGPU(_SysMonBase):
 class SysMonDisk(_SysMonBase):
     @classmethod
     def INPUT_TYPES(cls) -> Dict[str, Any]:
-        disks = sampler.disk_name_options()
+        disks = _DiskOptionList(sampler.disk_name_options())
         return {"required": {"物理磁盘": (disks, {"default": disks[0] if disks else "(无)"})}}
 
     RETURN_TYPES = ()
